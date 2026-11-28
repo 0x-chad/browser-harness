@@ -1113,6 +1113,7 @@ async def serve(d):
         finally:
             writer.close()
 
+    d.last_agent_activity = time.monotonic()
     serve_task = asyncio.create_task(ipc.serve(NAME, handler))
     stop_task = asyncio.create_task(d.stop.wait())
     idle_task = asyncio.create_task(watch_idle(d))
