@@ -1100,6 +1100,7 @@ async def serve(d):
                 resp = await d.handle(req)
             finally:
                 d.active_ipc_requests -= 1
+                d.note_agent_activity(req)
             writer.write((json.dumps(resp, default=str) + "\n").encode())
             await writer.drain()
         except Exception as e:
