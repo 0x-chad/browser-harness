@@ -1,6 +1,6 @@
 """CDP WS holder + IPC relay (Unix socket on POSIX, TCP loopback on Windows). One daemon per BU_NAME."""
 import asyncio, json, os, platform, socket, sys, time, urllib.error, urllib.request
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from collections import deque
 from pathlib import Path
 
@@ -27,6 +27,65 @@ def humanize_options():
         return HumanizeOptions(preset=preset)
     except ValueError as exc:
         raise RuntimeError(f"invalid BH_HUMANIZE_PRESET: {preset!r}") from exc
+
+
+def daemon_idle_seconds():
+    try:
+        value = float(os.environ.get("BH_DAEMON_IDLE_SECONDS", "0") or 0)
+    except ValueError:
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def pool_touch_config():
+    """Return the Browser Pool touch endpoint and token for explicit-activity CDP."""
+    raw = os.environ.get("BU_CDP_WS", "")
+    try:
+        endpoint = urlparse(raw)
+    except ValueError:
+        return None
+    query = parse_qs(endpoint.query)
+    token = (query.get("token") or [None])[0]
+    if (query.get("activity") or [None])[0] != "explicit" or not token:
+        return None
+    if endpoint.scheme == "ws":
+        scheme = "http"
+    elif endpoint.scheme == "wss":
+        scheme = "https"
+    else:
+        return None
+    if not endpoint.path.endswith("/cdp"):
+        return None
+    url = endpoint._replace(
+        scheme=scheme,
+        path=f"{endpoint.path[:-4]}/touch",
+        params="",
+        query="",
+        fragment="",
+    ).geturl()
+    return url, token
+
+
+def touch_pool_session():
+    config = pool_touch_config()
+    if config is None:
+        return
+    url, token = config
+    request = urllib.request.Request(
+        url,
+        data=b"",
+        method="POST",
+        headers={"authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        response.read()
+
+
+async def touch_pool_session_async():
+    try:
+        await asyncio.to_thread(touch_pool_session)
+    except Exception as exc:
+        log(f"browser-pool activity touch failed: {exc}")
 
 
 def _load_env():
@@ -464,6 +523,19 @@ class Daemon:
         self.events = deque(maxlen=BUF)
         self.dialog = None
         self.stop = None  # asyncio.Event, set inside start()
+        self.last_agent_activity = time.monotonic()
+        self.active_ipc_requests = 0
+        self.preserve_targets_on_shutdown = False
+        self._last_pool_touch = 0.0
+
+    def note_agent_activity(self, req):
+        if req.get("meta") == "ping":
+            return
+        now = time.monotonic()
+        self.last_agent_activity = now
+        if pool_touch_config() is not None and now - self._last_pool_touch >= 30:
+            self._last_pool_touch = now
+            asyncio.create_task(touch_pool_session_async())
 
     async def attach_first_page(self, replaces_session=None, enable_domains=True):
         """Attach to a real page (or any page). Sets self.session. Returns attached target or None."""
@@ -998,12 +1070,36 @@ class Daemon:
             return {"error": msg}
 
 
+async def watch_idle(d):
+    idle_seconds = daemon_idle_seconds()
+    if not idle_seconds:
+        return
+    while not d.stop.is_set():
+        remaining = idle_seconds - (time.monotonic() - d.last_agent_activity)
+        if remaining > 0:
+            await asyncio.sleep(min(remaining, 30))
+            continue
+        if d.active_ipc_requests:
+            await asyncio.sleep(1)
+            continue
+        d.preserve_targets_on_shutdown = True
+        log(f"idle for {idle_seconds:g}s; disconnecting pooled daemon")
+        d.stop.set()
+        return
+
+
 async def serve(d):
     async def handler(reader, writer):
         try:
             line = await reader.readline()
             if not line: return
-            resp = await d.handle(json.loads(line))
+            req = json.loads(line)
+            d.note_agent_activity(req)
+            d.active_ipc_requests += 1
+            try:
+                resp = await d.handle(req)
+            finally:
+                d.active_ipc_requests -= 1
             writer.write((json.dumps(resp, default=str) + "\n").encode())
             await writer.drain()
         except Exception as e:
@@ -1018,13 +1114,14 @@ async def serve(d):
 
     serve_task = asyncio.create_task(ipc.serve(NAME, handler))
     stop_task = asyncio.create_task(d.stop.wait())
+    idle_task = asyncio.create_task(watch_idle(d))
     await asyncio.sleep(0.05)  # let serve() bind so sock_addr() resolves to the live endpoint
     log(f"listening on {ipc.sock_addr(NAME)} (name={NAME}, remote={REMOTE_ID or 'local'})")
     try:
         await asyncio.wait({serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
         if serve_task.done(): await serve_task  # surfaces a serve crash
     finally:
-        for t in (serve_task, stop_task):
+        for t in (serve_task, stop_task, idle_task):
             t.cancel()
             try: await t
             except (asyncio.CancelledError, Exception): pass
@@ -1037,7 +1134,7 @@ async def serve(d):
         # d.stop (or finalization established the barrier after a server crash).
         # Take the same locks, in the same order as recovery, so cleanup closes
         # exactly the final daemon-owned target and never races creation.
-        if recoveries_drained:
+        if recoveries_drained and not d.preserve_targets_on_shutdown:
             async with d._session_state_lock:
                 async with d._dedicated_target_lock:
                     if d.dedicated_target_id and d.cdp:

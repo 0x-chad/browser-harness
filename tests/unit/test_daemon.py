@@ -6,6 +6,44 @@ import pytest
 from browser_harness import daemon
 
 
+def test_pool_touch_config_from_explicit_activity_url(monkeypatch):
+    monkeypatch.setenv(
+        "BU_CDP_WS",
+        "wss://browser.example/base/sessions/ticket/cdp?token=secret%2Bvalue&activity=explicit",
+    )
+    assert daemon.pool_touch_config() == (
+        "https://browser.example/base/sessions/ticket/touch",
+        "secret+value",
+    )
+
+
+def test_pool_touch_config_ignores_normal_cdp_url(monkeypatch):
+    monkeypatch.setenv("BU_CDP_WS", "ws://browser.example/sessions/ticket/cdp?token=secret")
+    assert daemon.pool_touch_config() is None
+
+
+def test_note_agent_activity_ignores_ping(monkeypatch):
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    d = daemon.Daemon()
+    before = d.last_agent_activity
+    d.note_agent_activity({"meta": "ping"})
+    assert d.last_agent_activity == before
+    d.note_agent_activity({"method": "Target.getTargets"})
+    assert d.last_agent_activity >= before
+
+
+def test_pooled_daemon_disconnects_after_ipc_idle(monkeypatch):
+    monkeypatch.setenv("BH_DAEMON_IDLE_SECONDS", "0.01")
+    d = daemon.Daemon()
+    d.stop = asyncio.Event()
+    d.last_agent_activity -= 1
+
+    asyncio.run(daemon.watch_idle(d))
+
+    assert d.stop.is_set()
+    assert d.preserve_targets_on_shutdown is True
+
+
 @pytest.mark.parametrize("preset", ["careful", "default", "quick"])
 def test_humanize_options_accepts_clearcote_presets(monkeypatch, preset):
     monkeypatch.setenv("BH_HUMANIZE_PRESET", preset)
